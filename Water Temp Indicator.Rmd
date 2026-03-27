@@ -1,0 +1,882 @@
+---
+title: "Water Temperature Indicator"
+author: "Erin Smith"
+date: "2026-03-27"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(dplyr)
+library(ggplot2)
+library(lubridate)
+library(ggpubr)
+library(tidyr)
+library(mgcv)
+library(gratia)
+library(forecast)
+```
+
+##Prepare Files
+
+### Load Data from each source
+
+####Load and Analyze Temperature Logger Data
+
+```{r load Logger data, warning=FALSE, message = FALSE}
+loggers2023 <- "Raw Data/2022.2023 Loggers"
+
+temp_2023 <- list.files(
+  path = loggers2023,
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+myfiles_2023 <- lapply(temp_2023, read.csv)
+
+loggers_2023 <- do.call(rbind, myfiles_2023)
+
+loggers2024 <- "Raw Data/2023.2024 Loggers"
+
+temp_2024 <- list.files(
+  path = loggers2024,
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+myfiles_2024 <- lapply(temp_2024, read.csv)
+
+loggers_2024 <- do.call(rbind, myfiles_2024)
+
+loggers<-rbind(loggers_2023,loggers_2024)
+
+loggers <- loggers %>%
+  mutate(
+    datetime = mdy_hm(Date)  )
+
+loggers$Site<-as.factor(loggers$Site)
+loggers$Temp_C<-as.numeric(loggers$Temp_C)
+loggers<-loggers[,-c(2:3)]
+
+logger_coords<-read.csv("Raw Data/Temp_logger_coordinates.csv")
+logger_coords$Site<-as.factor(logger_coords$Site)
+
+loggers<-loggers%>%
+  left_join(logger_coords,by="Site")
+
+loggers$Date<-as.Date(loggers$datetime,format="%M/%D/%y")
+loggers<-loggers[,-c(4:5)]
+
+loggers$Month<-month(loggers$Date)
+loggers$Year<-year(loggers$Date)
+loggers$DOY<-yday(loggers$Date)
+loggers$Site<-factor(loggers$Site,levels=c("Maitland","Hoople Bay","OPG Visitors","Across Pollys Gut","Riverdale Canal","Rotary Creek Mouth","SLC Bay Zone 3","RI Point","RI Inlet","Grays Creek Mouth","Grays Creek HalfUp","Esso Bay","Mage Creek","Hamilton Bridge","Pilon Canal","Butternut Isl","Meadow Bay","Robins House","Raisin R Midway","Finney Creek Mouth","Westley Creek Mouth","Sutherland Cr"))
+```
+
+```{r Initial plot of logger data}
+ggplot(data=loggers,
+       aes(x=Date,y=Temp_C,colour=Site))+
+  geom_point()+
+  theme_bw()
+```
+
+```{r Calculate summary stats for loggers, warning=FALSE, message = FALSE}
+loggers_spring<-loggers%>%
+  filter(Month>4 & Month<8)
+
+loggers_spring_daily<-loggers_spring%>%
+  group_by(Site,Date)%>%
+  summarise(Temp_C=mean(Temp_C,na.rm=T))%>%
+  summarise(HotDays = sum(Temp_C > 25, na.rm = TRUE))
+
+loggers_spring_mean<-loggers_spring%>%
+  group_by(Site)%>%
+  summarise(Temp_C.mean=mean(Temp_C,na.rm=T),
+            Temp_C.max=max(Temp_C,na.rm=T),
+            Temp_C.min=min(Temp_C,na.rm=T),
+            Temp_C.sd=sd(Temp_C,na.rm=T))%>% 
+  dplyr::mutate_if(is.numeric,round, 2)
+
+loggers_spring_mean<-loggers_spring_mean%>%
+  left_join(logger_coords,by="Site")
+
+loggers_spring_mean<-loggers_spring_mean%>%
+  left_join(loggers_spring_daily,by="Site")
+
+write.csv(loggers_spring_mean,"Results/Loggers_spring_summarystats.csv")
+
+ggplot(loggers_spring,aes(x=Site,y=Temp_C))+
+  geom_boxplot()+
+  theme_bw()+
+  theme(axis.text.x = element_text(angle=45))
+
+aov1<-aov(Temp_C~Site,data=loggers_spring)
+summary(aov1)
+TukeyHSD(aov1,conf.level = 0.95)
+```
+
+####Load Remaining data
+
+```{r Load Dam Data, warning=FALSE, message = FALSE}
+Dams<-read.csv("Raw Data/Dams/Water-temperature_20080101_20210106.csv")
+Dams_site<-read.csv("Raw Data/Dams/Dam_SiteData.csv")
+
+Dams<-Dams%>%
+  pivot_longer(!Date,names_to="Site",values_to="Temp_C")
+
+
+Dams<-Dams%>%
+  left_join(Dams_site,by="Site")
+Dams$Site<-as.factor(Dams$Site)
+Dams$Date<-as.Date(Dams$Date,format="%m/%d/%Y")
+
+Dams<-Dams%>%
+  mutate(River_section=case_when(
+    Site=="Iroquois"~"BN",
+    Site=="Saunders"~"ACM"
+                        ))
+```
+
+
+```{r Load ECCC data, warning=FALSE, message = FALSE}
+ECCC_SLR <- read.csv("Raw Data/ECCC/ECCC_SLR_Temp.csv")
+ECCC_Sites <- read.csv("Raw Data/ECCC/Water-Qual-Eau-Sites-National.csv")
+
+ECCC_SLR <- subset(ECCC_SLR, Site == "ON02MC0032")
+ECCC_Sites <- ECCC_Sites[, c(1, 7:8)]
+
+ECCC_SLR <- ECCC_SLR %>%
+  left_join(ECCC_Sites, by = "Site") %>%
+  mutate(Date_time = mdy_hm(Date_time))
+
+ECCC_SLR$Site <- as.factor(ECCC_SLR$Site)
+ECCC_SLR$Date <- date(ECCC_SLR$Date_time)
+ECCC_SLR$River_section <- "LSL"
+
+ECCC_SLR <- ECCC_SLR[, -2]
+
+ggplot(data = ECCC_SLR, aes(x = Date, y = Temp_C)) +
+  geom_point() +
+  theme_bw()
+
+Historic_ECCC <- read.csv("Raw Data/ECCC/Historic_ECCC_CleanData.csv")
+
+Historic_ECCC$Date <- as.Date(Historic_ECCC$Date, format = "%m/%d/%Y")
+##add location info
+
+Historic_ECCC_Sites <- read.csv("Raw Data/ECCC/ECCC_Historic_Sites.csv")
+
+Historic_ECCC <- Historic_ECCC %>%
+  left_join(Historic_ECCC_Sites, by = "Site")
+
+Historic_ECCC <- Historic_ECCC[, c(1, 4:8)]
+Historic_ECCC$River_section <- "LSF"
+```
+
+
+```{r Add NOAA Data, warning=FALSE, message = FALSE}
+ABAN6_path <- "Raw Data/NOAA_ABAN6"
+
+temp_ABAN6 <- list.files(
+  path = ABAN6_path,
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+myfiles_ABAN6 <- lapply(temp_ABAN6, read.csv)
+
+ABAN6 <- do.call(rbind, myfiles_ABAN6)
+
+ABAN6$Site<-"ABAN6"
+
+
+ALXN6_path <- "Raw Data/NOAA_ALXN6"
+
+temp_ALXN6 <- list.files(
+  path = ALXN6_path,
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+myfiles_ALXN6 <- lapply(temp_ALXN6, read.csv)
+
+ALXN6 <- do.call(rbind, myfiles_ALXN6)
+ALXN6<-ALXN6[-1,-c(5,18)]
+ALXN6$Site<-"ALXN6"
+
+OBGN6_path <- "Raw Data/NOAA_OBGN"
+
+temp_OBGN6 <- list.files(
+  path = OBGN6_path,
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+myfiles_OBGN6 <- lapply(temp_OBGN6, read.csv)
+
+OBGN6 <- do.call(rbind, myfiles_OBGN6)
+
+OBGN6<-OBGN6[-1,-c(5,18)]
+OBGN6 <- rename(OBGN6, YYYY = X.YY)
+OBGN6$Site<-"OBGN6"
+
+SUPN6_path <- "Raw Data/NOAA_SUPN6"
+
+temp_SUPN6 <- list.files(
+  path = SUPN6_path,
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+myfiles_SUPN6 <- lapply(temp_SUPN6, read.csv)
+
+SUPN6 <- do.call(rbind, myfiles_SUPN6)
+
+SUPN6$Site<-"SUPN6"
+
+SUPN6 <- rename(SUPN6, WDIR = WD)
+ABAN6 <- rename(ABAN6, WDIR = WD)
+SUPN6 <- rename(SUPN6, PRES = BAR)
+ABAN6 <- rename(ABAN6, PRES = BAR)
+
+NOAA<-rbind(ABAN6,ALXN6,SUPN6,OBGN6)
+
+NOAA_sites<-read.csv("Raw Data/NOAA_sites.csv")
+
+NOAA<-NOAA%>%
+  left_join(NOAA_sites,by="Site")
+
+NOAA<-NOAA[,-c(5:12,15:16)]
+date_string <- paste(NOAA$YYYY, NOAA$MM, NOAA$DD, sep = "/")
+NOAA$date <- as.Date(date_string, format = "%Y/%m/%d")
+
+NOAA<-NOAA[,-c(1:5)]
+
+colnames(NOAA) <- c("Temp_C",
+                    "Site",
+                    "River_section",
+                    "Latitude",
+                    "Longitude",
+                    "Date")
+NOAA$Temp_C <- as.numeric(NOAA$Temp_C)
+
+library(naniar)
+NOAA <- NOAA %>% replace_with_na(replace = list(Temp_C = 999))
+NOAA <- na.omit(NOAA)
+
+NOAA_daily <- NOAA %>%
+  group_by(Site, Date, Latitude, Longitude, River_section) %>%
+  summarize(Temp_C = mean(Temp_C))
+
+```
+
+```{r Load TINP data, warning=FALSE, message = FALSE}
+TINP<-read.csv("Raw Data/TINP/TINP_Temp_Sites.csv")
+TINP$Date<-as.Date(TINP$Date,format= "%m/%d/%Y")
+TINP$Site<-as.factor(TINP$Site)
+TINP$River_section<-"TI"
+TINP_comp<-TINP[,-c(2:4,6,8:9)]
+```
+
+```{r Load Water Intake Data, warning=FALSE, message = FALSE}
+WI_Brock<-read.csv("Raw Data/Water Intakes/Water_Intake_Brockville_2005_2024.csv")
+WI_Brock$Date<-as.Date(WI_Brock$Date,format="%m/%d/%Y")
+
+WI_Card<-read.csv("Raw Data/Water Intakes/Water_Intake_Cardinal_2008_2024.csv")
+WI_Card$Date<-as.Date(WI_Card$Date,format="%m/%d/%Y")
+
+WI_Corn<-read.csv("Raw Data/Water Intakes/Water_Intake_Cornwall_2016_2024.csv")
+WI_Corn$Date<-as.Date(WI_Corn$Date,format="%m/%d/%Y")
+
+WI_King<-read.csv("Raw Data/Water Intakes/Water_Intake_King Street Raw_2006_2023.csv")
+WI_King$Date<-as.Date(WI_King$Date,format="%m/%d/%Y")
+
+WI_Pres<-read.csv("Raw Data/Water Intakes/Water_Intake_Prescott_2017_2024.csv")
+WI_Pres$Date<-as.Date(WI_Pres$Date,format="%m/%d/%Y")
+
+Ganan_path <- "Raw Data/Water Intakes/Gananoque"
+
+temp_ganan <- list.files(
+  path = Ganan_path,
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+myfiles_ganan <- lapply(temp_ganan, read.csv)
+
+WI_Ganan <- do.call(rbind, myfiles_ganan)
+
+colnames(WI_Ganan)<-c("Date","Temp_C")
+WI_Ganan$Site<-"WIGAN"
+library(tidyr)
+WI_Ganan<-WI_Ganan |> separate_wider_delim(Date, " ", names = c("Date", "Time"))
+
+WI_Ganan$Temp_C<-as.numeric(WI_Ganan$Temp_C)
+WI_Ganan$Date<-as.Date(WI_Ganan$Date,format="%m/%d/%Y")
+WI_Ganan$River_section<-"TI"
+
+WI_Ganan_daily<-WI_Ganan%>%
+  group_by(Site,River_section,Date)%>%
+  summarise(Temp_C=mean(Temp_C,na.rm=T))
+
+WI_Ganan_daily$Year<-year(WI_Ganan_daily$Date)
+WI_Ganan_daily$Month<-month(WI_Ganan_daily$Date)
+WI_Ganan_daily$Day<-day(WI_Ganan_daily$Date)
+
+WI_Ganan_daily$Longitude<-"-76.163639"
+WI_Ganan_daily$Longitude<-as.numeric(WI_Ganan_daily$Longitude)
+WI_Ganan_daily$Latitude<-"44.319389"
+WI_Ganan_daily$Latitude<-as.numeric(WI_Ganan_daily$Latitude)
+
+WI_Ganan_daily$Depth_m<-"7.9"
+WI_Ganan_daily$Depth_m<-as.numeric(WI_Ganan_daily$Depth_m)
+WI_Ganan_daily$Location<-"MC"
+
+##combine all intake data
+WI_All<-rbind(WI_Brock,WI_Card,WI_Corn,WI_King,WI_Pres)
+
+WI_All<-WI_All[,-5]
+WI_All$Month<-month(WI_All$Date)
+
+WI_All<-bind_rows(WI_All,WI_Ganan_daily)
+
+WI_All<-WI_All[,-c(4:5,8:9,11)]
+```
+
+```{r Load FINS data, warning=FALSE, message = FALSE}
+FINS_temp<-read.csv("Raw Data/FINS/FINS_RR_data.csv")
+FINS_sites<-read.csv("Raw Data/FINS/FINS_RR_sites_sections.csv")
+
+FINS<-FINS_temp%>%
+  left_join(FINS_sites,by="Site")
+
+FINS_daily<-FINS[,-c(3:5,7:8)]
+
+FINS_daily$Date<-as.Date(FINS_daily$Date,format="%m/%d/%Y")
+FINS_daily$Site<-as.character(FINS_daily$Site)
+```
+
+
+```{r Load DWSP data, warning=FALSE, message = FALSE}
+DWSP_path <- "Raw Data/DWSP"
+
+temp_DWSP <- list.files(
+  path = DWSP_path,
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+myfiles_DWSP <- lapply(temp_DWSP, read.csv)
+
+change_type <- function(df) {
+  df$Result <- as.numeric(df$Result)
+  return(df)
+}
+
+# Apply the function to the list
+myfiles_DWSP <- lapply(myfiles_DWSP, change_type)
+
+DWSP <- bind_rows(myfiles_DWSP)
+
+DWSP$Station..<-as.numeric(DWSP$Station..)
+DWSP$Sample.Type<-as.factor(DWSP$Sample.Type)
+
+levels(DWSP$Sample.Type)
+DWSP_SLR<-DWSP%>%
+  filter(Sample.Type=="RAW WATER" & 
+           (Drinking.Water.System.Name=="BROCKVILLE  DRINKING WATER SYSTEM"|
+          Drinking.Water.System.Name=="KINGSTON DRINKING WATER SYSTEM - KING STREET"
+           )& Parameter=="TEMPERATURE, WATER")
+
+DWSP_SLR<-DWSP_SLR[,-c(2,4:6,8,10:15,17:25)]
+
+colnames(DWSP_SLR)<-c("Year","Location","Site","Sample_Date","Temp_C")
+
+library(tidyr)
+DWSP_SLR <- DWSP_SLR %>%
+  separate_wider_position(
+    col = Sample_Date,
+    widths = c(Year.x = 4, Month = 2,Day=2)
+  )
+
+DWSP_SLR$Date<-make_date(DWSP_SLR$Year,DWSP_SLR$Month,DWSP_SLR$Day)
+
+DWSP_SLR<-DWSP_SLR%>%
+  mutate(Site=case_when(
+    Location=="BROCKVILLE  DRINKING WATER SYSTEM"~"Brockville DWS",
+    Location=="KINGSTON DRINKING WATER SYSTEM - KING STREET"~"Kingston DWS",
+                        TRUE~"NA"
+                        ),
+    River_section=case_when(
+    Location=="BROCKVILLE  DRINKING WATER SYSTEM"~"BN",
+    Location=="KINGSTON DRINKING WATER SYSTEM - KING STREET"~"TI",
+                        TRUE~"NA"
+                        ))
+
+DWSP_SLR<-DWSP_SLR[,-c(1:2,4:6)]
+```
+
+```{r Add Lampsilis data, warning=FALSE, message = FALSE}
+lampsilis<-read.csv("Raw Data/Lampsilis/Lampsilis_RR_sections.csv")
+lampsilis$Date<-as.Date(lampsilis$Time,format="%m/%d/%Y")
+lampsilis<-lampsilis[,-c(1,3,7:14)]
+```
+
+#### Compile dataframes
+```{r Compile dataframes, warning=FALSE, message = FALSE}
+df_list <- list(
+  Dams = Dams,
+  ECCC = ECCC_SLR,
+  Historic_ECCC = Historic_ECCC,
+  NOAA = NOAA_daily,
+  TINP = TINP_comp,
+  DWSP = DWSP_SLR,
+  WI = WI_All,
+  FINS = FINS_daily,
+  lampsilis = lampsilis
+)
+Temp_all <- bind_rows(df_list, .id = "source")
+Temp_all$Year <- year(Temp_all$Date)
+Temp_all$DOY <- yday(Temp_all$Date)
+Temp_all$Site <- as.factor(Temp_all$Site)
+Temp_all$River_section <- as.factor(Temp_all$River_section)
+Temp_all$Date <- as.Date(Temp_all$Date)
+Temp_all$source <- as.factor(Temp_all$source)
+write.csv(Temp_all, "Combined_temp_daily.csv")
+
+Temp_depth <- read.csv("Combined_temp_daily_depth.csv")
+Temp_depth <- Temp_depth[, c(4, 15)]
+Temp_depth <- Temp_depth[!duplicated(Temp_depth), ]
+
+Temp_all <- Temp_all %>%
+  left_join(Temp_depth, by = "Site")
+
+Temp_all <- na.omit(Temp_all)
+Temp_all <- Temp_all %>%
+  mutate(location = ifelse(Depth > 2, "MC", "NS"))
+write.csv(Temp_all, "Temp_daily_depth_GAMs.csv")
+
+
+Meta_data <- Temp_all %>%
+  group_by(source, River_section) %>%
+  summarise(
+    Yearmin = min(Year),
+    Yearmax = max(Year),
+    Sites = n_distinct(Site),
+    temp_obs = sum(!is.na(Temp_C)),
+    Years = (max(Year) - min(Year))
+  )
+
+write.csv(Meta_data, "Results/RR_Temperature_Metadata.csv", row.names = FALSE)
+```
+
+
+##Calculate Summary statistics
+```{r Summary stats, warning=FALSE, message = FALSE}
+Temp_all$Month<-month(Temp_all$Date)
+Temp_all<-Temp_all%>%
+  mutate(season = case_when(
+      Month > 2 & Month < 6 ~ "Spring",
+      Month > 5 & Month < 9 ~ "Summer",
+      Month > 8 & Month < 12 ~ "Fall",
+      Month > 11 | Month < 3 ~ "Winter"
+    ))
+
+Temp_summary<-Temp_all%>%
+  group_by(location,Year,season)%>%
+  summarise(Temp=mean(Temp_C,na.rm=T))
+
+Temp_summary_wide<-Temp_summary%>%
+  pivot_wider(values_from = Temp,names_from = season)
+write.csv(Temp_summary_wide,"Results/Seasonal_averages.csv")
+
+mc_seasonal_plot<-ggplot(data=subset(Temp_summary,location=="MC"),
+                         aes(x=Year,y=Temp))+
+  geom_point()+
+  geom_smooth(method='gam')+
+  ylab("Water Temperature (°C)")+
+  facet_wrap(~season,scales="free")+
+  theme_bw()
+
+ggsave("Plots/Seasonal_MC_scatter.png",mc_seasonal_plot, dpi=300)
+
+
+ggplot(data=subset(Temp_all,location=="MC"),
+                    aes(x=DOY,y=Temp_C,colour=Year))+
+  geom_point()+
+  geom_smooth(method='gam')+
+  ylab("Water Temperature (°C)")+
+  theme_bw()
+
+```
+
+
+##Analyze the data
+```{r GAMs with full data set, warning=FALSE, message = FALSE}
+temp_gam_gs <- gam(
+  Temp_C ~ s(Year, bs = 'tp')+
+    s(Longitude, Latitude, bs = "ds", m = c(1, .5))+
+    s(source, bs = 're') +
+    s(DOY, bs = "tp") +
+    ti(Year, DOY, bs = 'tp', m = c(1, 0.5)) +
+    s(Depth, bs = 'tp'),
+  data = Temp_all,
+  method = "REML"
+)
+
+k.check(temp_gam_gs)
+appraise(temp_gam_gs)
+par(mfrow=c(1,2))
+acf(resid(temp_gam_gs), lag.max = 36, main = "ACF")
+pacf(resid(temp_gam_gs), lag.max = 36, main = "pACF")
+
+#lots of autocorrelation
+```
+
+```{r Deal with autocorrelation, warning=FALSE, message = FALSE}
+temp_gamm<-gamm(Temp_C ~ s(Year,k=10, bs="tp")+
+    s(Longitude, Latitude, bs = "ds", m = c(1, .5))+
+    s(source, bs = 're') +
+    s(DOY, bs = "tp") +
+    ti(Year, DOY, bs = 'tp', m = c(1, 0.5)) +
+    s(Depth, bs = 'tp') , 
+          data=Temp_all,method="REML")
+
+arma_res <- auto.arima(resid(temp_gamm$lme, type = "normalized"),
+                       stationary = TRUE, seasonal = FALSE)
+arma_res
+
+#temp_gamm_ARMA1<-gamm(Temp_C ~ s(Year,k=10, bs="tp")+
+#    s(Longitude, Latitude, bs = "ds", m = c(1, .5))+
+#    s(source, bs = 're') +
+#    s(DOY, bs = "tp") +
+#    ti(Year, DOY, bs = 'tp', m = c(1, 0.5)) +
+#    s(Depth, bs = 'tp') , 
+#          data=Temp_all,method="REML", correlation = corARMA(form = ~1|Year,p=1))
+
+#appraise(temp_gamm_ARMA1$gam)
+#par(mfrow=c(1,2))
+#res <- resid(temp_gamm_ARMA1$lme, type = "normalized")
+#acf(res, lag.max = 36, main = "ACF - AR(1) errors")
+#pacf(res, lag.max = 36, main = "pACF- AR(1) errors")
+
+#temp_gamm_ARMA2<-gamm(Temp_C ~ s(Year,k=10, bs="tp")+
+#    s(Longitude, Latitude, bs = "ds", m = c(1, .5))+
+#    s(source, bs = 're') +
+#    s(DOY, bs = "tp") +
+#    ti(Year, DOY, bs = 'tp', m = c(1, 0.5)) +
+#    s(Depth, bs = 'tp') , 
+#          data=Temp_all,method="REML", correlation = corARMA(form = ~1|Year,p=2))
+
+#appraise(temp_gamm_ARMA1$gam)
+#par(mfrow=c(1,2))
+#res <- resid(temp_gamm_ARMA1$lme, type = "normalized")
+#acf(res, lag.max = 36, main = "ACF - AR(1) errors")
+#pacf(res, lag.max = 36, main = "pACF- AR(1) errors")
+
+#AIC(temp_gamm_base$lme,temp_gamm$lme)
+
+```
+
+```{r Analyze main channel data, warning=FALSE, message = FALSE}
+Temp_main<-Temp_all%>%
+  filter(location=="MC")
+write.csv(Temp_main,"MainChannel_Temp.csv")
+
+temp_gam_gs <- gam(
+  Temp_C ~ s(Year, bs = 'tp')+
+    s(Longitude, Latitude, bs = "ds", m = c(1, .5),k=5)+
+    s(source, bs = 're') +
+    s(DOY, bs = "tp") +
+    ti(Year, DOY, bs = 'tp', m = c(1, 0.5)) +
+    s(Depth, bs = 'tp')  ,
+  data = Temp_all,
+  method = "REML")
+
+appraise(temp_gam_gs)
+par(mfrow=c(1,2))
+
+acf(resid(temp_gam_gs), lag.max = 36, main = "ACF")
+pacf(resid(temp_gam_gs), lag.max = 36, main = "ACF")
+
+```
+
+Too many issues with analyzing all data together, need to pull out subsets for analysis
+
+##Analyze data sets separately
+###GAM analysis of NOAA buoy data
+```{r NOAA Analysis, warning=FALSE, message = FALSE}
+NOAA_daily$DOY <- yday(NOAA_daily$Date)
+NOAA_daily$Site <- as.factor(NOAA_daily$Site)
+NOAA_daily$Year <- year(NOAA_daily$Date)
+
+gam_NOAA <- gam(
+  Temp_C ~ s(Year, bs = 'tp') +
+    s(Site, bs = 're') +
+    s(DOY, bs = 'tp') +
+    ti(Year, DOY, bs = 'tp', m = c(1, 0.5)),
+  data = NOAA_daily,
+  method = "REML"
+)
+
+summary(gam_NOAA)
+
+k.check(gam_NOAA)
+appraise(gam_NOAA)
+par(mfrow = c(1, 2))
+acf(resid(gam_NOAA), lag.max = 36, main = "ACF")
+pacf(resid(gam_NOAA), lag.max = 36, main = "pACF")
+
+gamm_NOAA <- gamm(
+  Temp_C ~ s(Year, bs = 'tp') +
+    s(Site, bs = 're') +
+    s(DOY, bs = 'tp') +
+    ti(Year, DOY, bs = 'tp', m = c(1, 0.5)),
+  data = NOAA_daily,
+  method = "REML",
+  correlation = corARMA(form = ~ 1 | Year, p = 1)
+)
+
+appraise(gamm_NOAA$gam)
+par(mfrow = c(1, 2))
+res <- resid(gamm_NOAA$lme, type = "normalized")
+acf(res, lag.max = 36, main = "ACF - AR(1) errors")
+pacf(res, lag.max = 36, main = "pACF- AR(1) errors")
+
+gamm_NOAA_AR2 <- gamm(
+  Temp_C ~ s(Year, bs = 'tp') +
+    s(Site, bs = 're') +
+    s(DOY, bs = 'tp') +
+    ti(Year, DOY, bs = 'tp', m = c(1, 0.5)),
+  data = NOAA_daily,
+  method = "REML",
+  correlation = corARMA(form = ~ 1 | Year, p = 2)
+)
+
+appraise(gamm_NOAA_AR2$gam)
+par(mfrow=c(1,2))
+res <- resid(gamm_NOAA_AR2$lme, type = "normalized")
+acf(res, lag.max = 36, main = "ACF - AR(1) errors")
+pacf(res, lag.max = 36, main = "pACF- AR(1) errors")
+
+AIC(gamm_NOAA$lme,gamm_NOAA_AR2$lme)
+
+#model with p=2 is best (no improvement with p=3)
+summary(gamm_NOAA_AR2$gam)
+draw(gamm_NOAA_AR2$gam)
+```
+
+```{r Visualize NOAA GAM,warning=FALSE, message = FALSE}
+m2.d <- derivatives(gamm_NOAA_AR2$gam, term = "s(Year)", n = 200)
+m2.d <- m2.d %>%
+  mutate(change = ifelse(.upper_ci < 0, "dec",
+                         if_else(.lower_ci > 0, "inc", "")))
+
+sm_year <- smooth_estimates(gamm_NOAA_AR2$gam, smooth = "s(Year)", dist = 0.05)
+sm_year$upper <- sm_year$.estimate + 1.96 * sm_year$.se
+sm_year$lower <- sm_year$.estimate - 1.96 * sm_year$.se
+# add partial residuals to data
+NOAA_daily<-na.omit(NOAA_daily)
+
+NOAA_daily <- NOAA_daily |>
+  add_partial_residuals(gamm_NOAA_AR2$gam,select="s(Year)")
+names(NOAA_daily)[names(NOAA_daily) == 's(Year)'] <- 'res.year'
+
+Temp_year_plot<- ggplot(sm_year, aes(x = Year, y = .estimate))+
+  geom_point(data = NOAA_daily,aes(x=Year, y =res.year),
+             alpha=0.4,colour="grey")+ 
+  geom_ribbon(alpha = 0.5,
+              aes(ymin = lower, ymax = upper, fill = "confidence interval")) +
+  geom_line(data = sm_year,
+            aes(x = Year, y = .estimate, color = "GAM"),
+            linewidth = 1) +
+  scale_fill_manual(values = "lightblue", name = NULL) +
+  scale_color_manual(values = "blue", name = NULL) +
+  ylab("Partial effect of year \n on Water Temperature") +
+  scale_x_continuous(name = "Year",
+                     breaks = c(1990, 2000, 2010, 2020)) +
+  theme_minimal(base_size = 18) +
+  theme(legend.position = "none")
+
+Temp_year_plot
+#this doesn't make sense with the data go back to check if something is missing from the model
+```
+
+###Analyze FINS data
+```{r Analyze FINS data, warning=FALSE, message = FALSE}
+FINS<-subset(Temp_all,source=="FINS")
+
+FINS_gam<-gam(Temp_C~s(Year,bs='tp',k=8)+
+                s(Longitude, Latitude, bs= 'ds',m=c(0.5,1))+
+                s(DOY,bs='tp',k=15)+
+                ti(Year, DOY, bs='tp', m = c(1, 0.5)),
+              data=FINS,method='REML')
+
+summary(FINS_gam)
+
+appraise(FINS_gam)
+par(mfrow=c(1,2))
+acf(resid(FINS_gam), lag.max = 36, main = "ACF")
+pacf(resid(FINS_gam), lag.max = 36, main = "pACF")
+k.check(FINS_gam)
+
+draw(FINS_gam)
+ FINS <- transform(FINS, Time = as.numeric(Date) / 1000)
+ 
+FINS_gamm<-gamm(Temp_C~s(Year,bs='tp',k=8)+
+                s(Longitude, Latitude, bs= 'ds',m=c(0.5,1))+
+                s(DOY,bs='tp',k=15)+
+                ti(Year, DOY, bs='tp', m = c(1, 0.5)),
+              data=FINS,method='REML')
+
+appraise(FINS_gamm$gam)
+par(mfrow=c(1,2))
+acf(resid(FINS_gamm$gam), lag.max = 36, main = "ACF")
+pacf(resid(FINS_gamm$gam), lag.max = 36, main = "pACF")
+k.check(FINS_gamm$gam)
+
+arma_res_FINS <- auto.arima(resid(FINS_gamm$lme, type = "normalized"),
+                       stationary = TRUE, seasonal = FALSE)
+arma_res_FINS
+
+for (i in 1:8) {
+    m <- gamm(Temp_C~s(Year,bs='tp',k=8)+
+                s(Longitude, Latitude, bs= 'ds',m=c(0.5,1))+
+                s(DOY,bs='tp')+
+                ti(Year, DOY, bs='tp', m = c(1, 0.5)),
+              data=FINS,method='REML',
+              correlation=corARMA(form = ~1|Year,p=i))
+    assign(paste0("m", i), m) 
+}
+anova(m1$lme, m2$lme, m3$lme, m4$lme, m5$lme, m6$lme, m7$lme, m8$lme)
+#model 2 is the best 
+
+png("Plots/FINS_Diagnostic_GAM.png",width=1200,height=1000,res=120)
+appraise(m2$gam)
+dev.off()
+
+png("Plots/acf.pcf_FINS_GAM.png",width=1200,height=800,res=120)
+par(mfrow=c(1,2))
+acf(resid(m2$gam), lag.max = 36, main = "ACF")
+pacf(resid(m2$gam), lag.max = 36, main = "pACF")
+dev.off()
+k.check(m2$gam)
+
+summary(m2$gam)
+draw(m2$gam)
+
+sm <-  smooth_estimates(m2$gam, smooth = "s(Longitude,Latitude)",
+                        n=400, dist = 0.02)
+library(raster)
+sm1 <- as.data.frame(sm[, c(6:7, 4)])
+dfr <- rasterFromXYZ(sm1, crs = "+datum=WGS84")
+plot(dfr)
+writeRaster(dfr, 'Results/FINS_Temp_GAM_longlat_v2.tif', overwrite = TRUE)
+```
+##Analyze community science data 
+###Water Rangers
+```{r Load water rangers data, warning=FALSE, message = FALSE}
+wr<-read.csv("Raw Data/Water Rangers/RI_WaterRAngers_March2_USLR_Temp_RS.csv")
+wr$Date<-as.Date(wr$Date,format="%m/%d/%Y")
+
+wr_daily<-wr%>%
+  group_by(Location,Date,River_section,Latitude,Longitude)%>%
+  summarize(temp=mean(Temp_C,na.rm=T))
+
+wr_daily$Year<-year(wr_daily$Date)
+wr_daily$DOY<-yday(wr_daily$Date)
+wr_daily$Month<-month(wr_daily$Date)
+wr_daily$River_section<-as.factor(wr_daily$River_section)
+wr_daily$Location<-as.factor(wr_daily$Location)
+
+wr_daily<-wr_daily%>%
+  mutate(season = case_when(
+      Month > 2 & Month < 6 ~ "spring",
+      Month > 5 & Month < 9 ~ "summer",
+      Month > 8 & Month < 12 ~ "fall",
+      Month > 11 | Month < 3 ~ "winter"
+    ))
+
+wr_summary<-wr_daily%>%
+  group_by(season,River_section)%>%
+  summarize(Temp=mean(temp,na.rm=T))
+
+wr_summary_wide<-wr_summary%>%
+  pivot_wider(values_from = Temp,names_from = season)
+write.csv(wr_summary_wide,"Results/WR_Seasonal_averages.csv")
+
+ggplot(wr_daily,aes(x=Date,y=temp,colour=River_section))+
+  geom_point()+
+  theme_bw()
+
+
+WR_DOY<-ggplot(wr_daily,aes(x=DOY,y=temp,colour=Year))+
+  geom_point()+
+  ylab("Water Temperature (°C)")+
+  geom_smooth(method="gam")+
+  theme_bw(base_size=14)
+
+ggsave("Plots/DOY_WR_plot.png",dpi=300,width=12,height=8)
+```
+
+```{r GAM water ranger data, warning=FALSE, message = FALSE}
+wr_gam<-gam(temp~s(Year,bs='tp',k=5)+
+              s(Longitude,Latitude,bs='ds',m=c(1,0.5))+
+              s(DOY,bs='tp')+
+              ti(Year,DOY,bs='tp'),
+            data=wr_daily,method='REML')
+
+wr_gam_scat<-gam(temp~s(Year,bs='tp',k=5)+
+              s(Longitude,Latitude,bs='ds',m=c(1,0.5))+
+              s(DOY,bs='tp')+
+              ti(Year,DOY,bs='tp'),
+            data=wr_daily,method='REML',
+            family='scat')
+
+appraise(wr_gam)
+par(mfrow=c(1,2))
+acf(resid(wr_gam), lag.max = 36, main = "ACF")
+pacf(resid(wr_gam), lag.max = 36, main = "pACF")
+
+
+appraise(wr_gam)
+appraise(wr_gam_scat)
+par(mfrow=c(1,2))
+acf(resid(wr_gam_scat), lag.max = 36, main = "ACF")
+pacf(resid(wr_gam_scat), lag.max = 36, main = "pACF")
+
+summary(wr_gam)
+draw(wr_gam)
+```
+
+```{r check temperature maxs, warning=FALSE, message = FALSE}
+wr_hot<-wr_daily%>%
+  filter(temp>25)
+
+wr_hot$Year<-as.factor(wr_hot$Year)
+wr_hot_summary<-wr_hot|>
+  group_by(Year,River_section)%>%
+  tally()
+```
+
+```{r trends in WR data, warning=FALSE, message = FALSE}
+wr_meta<-wr_daily%>%
+  group_by(Year,River_section)%>%
+  tally()
+
+wr_meta$River_section<-factor(wr_meta$River_section, 
+                              levels = c("TI", "BN", "LSL","ACM","LSF"))
+
+library(viridis)
+
+WR_count<-ggplot(wr_meta, aes(fill=River_section, y=n, x=Year)) + 
+    geom_bar(position="stack", stat="identity")+
+  ylab("Count (n)")+
+  scale_fill_viridis(discrete = T,direction=-1) +
+  guides(fill=guide_legend(title="River section"))+
+  scale_x_continuous(breaks=seq(2019,2026,1))+
+  theme_bw(base_size=14)
+
+ggsave("Plots/WR_count_RS.png",WR_count,dpi=300,width=12,height=8)
+```
+
